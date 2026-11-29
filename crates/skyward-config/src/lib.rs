@@ -304,11 +304,15 @@ pub struct Modules {
     /// source's modules.dep and load first.
     #[serde(default)]
     pub load: Vec<String>,
+    /// Device modules loaded before the required list, when the installed
+    /// kernel supplies them. A present module must still load successfully.
+    #[serde(default)]
+    pub load_optional: Vec<String>,
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        Self { sources: default_module_sources(), load: Vec::new() }
+        Self { sources: default_module_sources(), load: Vec::new(), load_optional: Vec::new() }
     }
 }
 

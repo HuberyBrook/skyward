@@ -176,7 +176,10 @@ fn describe_hardware(wanted: &[String]) -> Result<String> {
 /// against and give the directory they are in. A phone whose partitions
 /// need no bundle has none to open.
 pub fn libraries() -> Result<Option<PathBuf>> {
-    let Some(version) = skyward_sys::prop(VENDOR_INTERFACE) else { return Ok(None) };
+    let installed = skyward_vab::current_slot()?.map(skyward_info::installed_props).transpose()?;
+    let version = installed.as_ref().and_then(|props| props.get(VENDOR_INTERFACE)).cloned()
+        .or_else(|| skyward_sys::prop(VENDOR_INTERFACE));
+    let Some(version) = version else { return Ok(None) };
     Ok(bundle(&format!("com.android.vndk.v{version}"))?.map(|at| at.join(BUNDLE_LIBS)))
 }
 

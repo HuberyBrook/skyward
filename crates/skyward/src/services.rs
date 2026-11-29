@@ -169,7 +169,7 @@ fn ready(s: &Service) -> Result<()> {
     let until = Instant::now() + READY_TIMEOUT;
     loop {
         if let Some(name) = &s.ready_property {
-            if skyward_sys::prop(name).is_some_and(|v| !v.is_empty()) {
+            if skyward_sys::prop(name).is_some_and(|v| !matches!(v.as_str(), "" | "false" | "0")) {
                 return Ok(());
             }
         }

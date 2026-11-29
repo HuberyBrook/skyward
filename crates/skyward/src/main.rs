@@ -229,8 +229,8 @@ fn main() -> Result<()> {
         Cmd::Modules { source } => modules(&source),
         Cmd::Load { config, names } => {
             let cfg = DeviceConfig::load(&config)?;
-            let names = if names.is_empty() { cfg.modules.load.clone() } else { names };
-            for path in load_modules(&cfg, &names)? {
+            let loaded = if names.is_empty() { load_configured_modules(&cfg)? } else { load_modules(&cfg, &names)? };
+            for path in loaded {
                 println!("{}", path.display());
             }
             Ok(())
@@ -477,6 +477,17 @@ fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
     skyward_modules::load(&dirs, names)
 }
 
+/// Load the optional stock modules that exist, then the required modules.
+fn load_configured_modules(cfg: &DeviceConfig) -> Result<Vec<PathBuf>> {
+    let dirs = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+    let names: Vec<String> = cfg.modules.load_optional.iter()
+        .filter(|name| dirs.iter().any(|dir| dir.join(format!("{name}.ko")).is_file()))
+        .chain(&cfg.modules.load)
+        .cloned()
+        .collect();
+    skyward_modules::load(&dirs, &names)
+}
+
 /// Where the kernel's binderfs is mounted when the recovery's init has made
 /// no binder nodes, and the nodes the phone's own programs look for.
 #[cfg(target_os = "android")]
@@ -551,7 +562,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
         let at = skyward_block::fstab::mount(name).with_context(|| format!("mount {name}"))?;
         skyward_sys::kmsg(&format!("{name} is mounted on {}", at.display()))?;
     }
-    for path in load_modules(cfg, &cfg.modules.load).context("load the configured kernel modules")? {
+    for path in load_configured_modules(cfg).context("load the configured kernel modules")? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
     if !cfg.owners.is_empty() {

@@ -42,11 +42,18 @@ density = 360
 
 [modules]
 sources = ["vendor_boot", "vendor_dlkm", "vendor"]
-# 触摸：Novatek NT36532。顺序照抄真机 modules.load 的行序（行号见下）：
-#   136 nt36xxx-i2c.ko → 253 xiaomi_touch.ko → 254 nt36532_touch.ko
-# 先加载 I2C 传输层，再加载小米触摸抽象层，最后才是 NT36532 本体。
-# 顺序颠倒会让 nt36532_touch 在 probe 时找不到 xiaomi_touch 的符号。
-load = ["nt36xxx-i2c", "xiaomi_touch", "nt36532_touch"]
+# 原厂模块仍按原顺序加载。yudi 的 6.6 NT36532 驱动不带前两个模块。
+load_optional = ["nt36xxx-i2c", "xiaomi_touch"]
+load = ["nt36532_touch"]
+
+# fstab.qcom 选取当前槽的 modem。QCA6490 的 amss/board data 在
+# /vendor/firmware_mnt/image/qca6490 下，Recovery 的 ueventd 从 /firmware 查找。
+[firmware]
+partition = "modem"
+
+# 按本机 fstab 挂载 TEE 和无线配置使用的持久分区。
+[partitions]
+mounted = ["persist"]
 
 # 触摸坐标：面板与系统持有方向差 90°。
 # 这块面板原生是 2880x1800（横屏），DRM mode 也是 2880x1800x120vid，
@@ -165,7 +172,8 @@ groups = ["root", "system", "wakelock", "graphics"]
 # libraries 顺序即手工验证成功的顺序；vndk 目录由 skyward 自动追加。
 [[service]]
 path = "/mnt/system/system/bin/servicemanager"
-libraries = ["/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap", "/apex/com.android.vndk.v32/lib64"]
+loader = "/system/bin/bootstrap/linker64"
+libraries = ["/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
 user = "root"
 groups = ["root"]
 
@@ -174,9 +182,11 @@ path = "/mnt/system_ext/bin/hwservicemanager"
 # 注意：/mnt/system/system/bin/hwservicemanager 是指向
 # /system/system_ext/bin/... 的绝对路径符号链接，recovery 下解析不了，
 # 真实文件在 system_ext 分区（挂载在 /mnt/system_ext）。
-libraries = ["/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap", "/apex/com.android.vndk.v32/lib64"]
-user = "root"
-groups = ["root"]
+loader = "/system/bin/bootstrap/linker64"
+libraries = ["/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64", "/mnt/system_ext/lib64"]
+ready_property = "hwservicemanager.ready"
+user = "system"
+groups = ["system", "readproc"]
 
 # 照抄 TWRP（YARP）真机验证过的定义，逐字对应：
 #   qseecomd        /vendor/etc/init/qseecomd.rc        root:root drmrpc
@@ -187,28 +197,36 @@ groups = ["root"]
 [[service]]
 path = "/vendor/bin/qseecomd"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap", "/apex/com.android.vndk.v32/lib64"]
+libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
 user = "root"
 groups = ["root", "drmrpc"]
 
 [[service]]
 path = "/vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap", "/apex/com.android.vndk.v32/lib64"]
+libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
+ready_hardware_service = "vendor.qti.hardware.qseecom@1.0::IQSEECom/default"
 user = "system"
 groups = ["system", "drmrpc"]
 
 [[service]]
 path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap", "/apex/com.android.vndk.v32/lib64"]
+libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
+ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
+registers = [
+    "android.hardware.security.keymint.IRemotelyProvisionedComponent/default",
+    "android.hardware.security.secureclock.ISecureClock/default",
+    "android.hardware.security.sharedsecret.ISharedSecret/default",
+]
 user = "system"
 groups = ["system", "drmrpc"]
 
 [[service]]
 path = "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap", "/apex/com.android.vndk.v32/lib64"]
+libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
+ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 user = "system"
 groups = ["system"]
 
