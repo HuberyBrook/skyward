@@ -1079,7 +1079,8 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
     // says so in the kernel log; the panel reports nothing until then. Read
     // that line so the note goes as soon as the panel is really up, without
     // waiting for a finger.
-    let mut firmware_watch = (!cfg.touch.firmware.is_empty()).then(FirmwareWatch::open).flatten();
+    let waits_for_firmware = !cfg.touch.firmware.is_empty();
+    let mut firmware_watch = waits_for_firmware.then(FirmwareWatch::open).flatten();
     let mut firmware_written = false;
     let mut firmware_at = Instant::now();
     // adbd and fastbootd ask over it to go over to fastboot and back.
@@ -1420,15 +1421,13 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
         }
         // NT36532 can register its evdev node before the controller runs.
         // Repaint when the controller logs success, even without input.
-        if !firmware_written
+        if waits_for_firmware && !firmware_written
             && firmware_at.elapsed() >= Duration::from_millis(250)
         {
             firmware_at = Instant::now();
-            if let Some(watch) = &mut firmware_watch {
-                firmware_written = watch.written();
-            }
+            firmware_written = hubery_touch_ready() || firmware_watch.as_mut().is_some_and(FirmwareWatch::written);
         }
-        let ready = inputs.has_panel() && (firmware_written || firmware_watch.is_none());
+        let ready = inputs.has_panel() && (firmware_written || !waits_for_firmware);
         app.set_touch_starting(!ready && (inputs.has_panel() || !touch_known));
         for fx in app.tick(now) {
             match fx {
@@ -1632,7 +1631,7 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
         }
         fds.push(readings.fd());
         if let Some(fd) = orientation.as_ref().and_then(Sensor::fd) { fds.push(fd); }
-        let waiting_for_firmware = !firmware_written && firmware_watch.is_some();
+        let waiting_for_firmware = waits_for_firmware && !firmware_written;
         wait(&fds, if waiting_for_firmware && panel.is_some() { timeout.min(250) } else { timeout })?;
         let now = monotonic_ms();
         for slept in sleeper.slept() {
@@ -2701,6 +2700,18 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
             app.file_transfer_failed(false, &skyward_ui::fmt::transfer_stopped(app.state.lang, &format!("{why:#}")), now);
         }
     }
+}
+
+/// The reconstructed 6.6 driver exposes its controller status instead of
+/// emitting the stock firmware-success message.
+fn hubery_touch_ready() -> bool {
+    let Ok(devices) = fs::read_dir("/sys/bus/spi/drivers/hubery-NVT-ts") else { return false };
+    devices.flatten().any(|device| {
+        fs::read_to_string(device.path().join("diagnostic_status")).is_ok_and(|status| {
+            ["awake=1", "bus_suspended=0", "irq_enabled=1", "last_fw_error=0"].iter()
+                .all(|expected| status.split_whitespace().any(|field| field == *expected))
+        })
+    })
 }
 
 /// The kernel's log, read for the line the panel's driver writes once its
