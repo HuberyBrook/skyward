@@ -772,10 +772,14 @@ fn recovery() -> Result<()> {
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
         // A recovery that ended with a function of its own in the port took
         // the port with it; going through "none" takes that function off.
-        if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != "adb") {
-            skyward_sys::usb::set("none", std::time::Duration::from_secs(5))?;
+        if matches!(skyward_sys::prop("sys.usb.state").as_deref(), Some("mtp,adb" | "fastboot" | "sideload")) {
+            if let Err(error) = skyward_sys::usb::set("none", std::time::Duration::from_secs(5)) {
+                let _ = skyward_sys::kmsg(&format!("clear the old USB mode: {error:#}"));
+            }
         }
-        skyward_sys::set_prop("sys.usb.config", "adb")?;
+        if let Err(error) = skyward_sys::set_prop("sys.usb.config", "adb") {
+            let _ = skyward_sys::kmsg(&format!("start adb: {error:#}"));
+        }
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
         let request = message.request();

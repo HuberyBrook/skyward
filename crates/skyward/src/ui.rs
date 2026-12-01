@@ -232,7 +232,13 @@ impl Transfer {
     /// Stop serving: a port at rest goes back to adb alone first.
     fn stop(self, rests: bool) -> Result<()> {
         skyward_sys::usb::set_mtp(false);
-        let switched = if rests { skyward_sys::usb::switch("adb", USB_TIMEOUT) } else { Ok(()) };
+        let is_adb = ["sys.usb.state", "sys.usb.config"].iter()
+            .all(|property| skyward_sys::prop(property).as_deref() == Some("adb"));
+        let switched = if rests && !is_adb {
+            skyward_sys::usb::switch("adb", USB_TIMEOUT)
+        } else {
+            Ok(())
+        };
         let stopped = self.service.stop();
         switched.and(stopped)
     }
@@ -1161,19 +1167,8 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
     // why it did not come up goes to the kernel log and on screen.
     let mut fastboot = first == Screen::Fastboot;
     let mut port_at = Instant::now();
-    // File transfer runs while its switch is on, and offers internal
-    // storage while that is open; one that does not start says why on
-    // screen, and the recovery carries on.
+    // Start with adb alone. MTP joins only when there is unlocked storage.
     let mut transfer: Option<Transfer> = None;
-    if app.state.file_transfer {
-        match Transfer::start(cfg, &info, app.state.time_zone) {
-            Ok(t) => transfer = Some(t),
-            Err(e) => {
-                skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
-                app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(app.state.lang, &format!("{e:#}")), monotonic_ms());
-            }
-        }
-    }
     // A sideload has the port, which goes back to rest once it ends.
     let mut sideloading = false;
     if fastboot {
@@ -1333,14 +1328,6 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
     // /metadata to fastbootd until the recovery's pages come up.
     if let (Some(worker), false, false) = (systems_worker.as_mut(), switch_asked, fastboot) {
         worker.send(systems::Task::Resume);
-    }
-    // The port came up with adb alone; at rest it offers file transfer
-    // beside it.
-    if transfer.is_some() && !fastboot && !sideloading {
-        if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
-            skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-            app.report(&format!("{e:#}"), monotonic_ms());
-        }
     }
     // Once the work the system asked for is done, the page shows it for a
     // moment; then the phone starts the system, or powers off where the
@@ -2653,43 +2640,47 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
                     }
                     // A port that something else has takes file transfer
                     // on, or leaves it, when it comes back to rest.
-                    Effect::FileTransfer(on) => {
-                        let rests = !fastboot && !sideloading;
-                        match (on, transfer.take()) {
-                            (true, None) => match Transfer::start(cfg, &info, app.state.time_zone) {
-                                Ok(t) => {
-                                    transfer = Some(t);
-                                    if rests {
-                                        if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
-                                            skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-                                            app.report(&format!("{e:#}"), now);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
-                                    app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(app.state.lang, &format!("{e:#}")), now);
-                                }
-                            },
-                            (false, Some(t)) => {
-                                if let Err(e) = t.stop(rests) {
-                                    skyward_sys::kmsg(&format!("file transfer did not stop cleanly: {e:#}"))?;
-                                    app.report(&skyward_ui::fmt::transfer_left_on(app.state.lang, &format!("{e:#}")), now);
-                                }
+                    Effect::FileTransfer(false) => {
+                        if let Some(t) = transfer.take() {
+                            if let Err(e) = t.stop(!fastboot && !sideloading) {
+                                skyward_sys::kmsg(&format!("file transfer did not stop cleanly: {e:#}"))?;
+                                app.report(&skyward_ui::fmt::transfer_left_on(app.state.lang, &format!("{e:#}")), now);
                             }
-                            (on, t) => unreachable!("the switch turned file transfer {on} while it was {}", t.is_some()),
                         }
                     }
+                    Effect::FileTransfer(true) => {}
                 }
             }
         }
         // Internal storage goes to the computer while it is open, and no
         // erasing or installing could take it away. File transfer that does
         // not follow, or whose service ended, stops, and the page says why.
+        let offer = app.state.data.storage_open() && eraser.is_none() && installer.is_none();
+        if app.state.file_transfer && offer && transfer.is_none() && !fastboot && !sideloading {
+            match Transfer::start(cfg, &info, app.state.time_zone) {
+                Ok(mut t) => {
+                    let activated = t.offer(true, app.state.lang)
+                        .and_then(|()| skyward_sys::usb::switch("mtp,adb", USB_TIMEOUT));
+                    match activated {
+                        Ok(()) => transfer = Some(t),
+                        Err(error) => {
+                            if let Err(fallback) = t.stop(true) {
+                                let _ = skyward_sys::kmsg(&format!("restore adb after MTP failed: {fallback:#}"));
+                            }
+                            skyward_sys::kmsg(&format!("file transfer did not bind: {error:#}"))?;
+                            app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(app.state.lang, &format!("{error:#}")), now);
+                        }
+                    }
+                }
+                Err(error) => {
+                    skyward_sys::kmsg(&format!("file transfer did not start: {error:#}"))?;
+                    app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(app.state.lang, &format!("{error:#}")), now);
+                }
+            }
+        }
         let kept = match &mut transfer {
             Some(t) if !t.service.running() => Err(anyhow!("the file transfer service ended")),
             Some(t) => {
-                let offer = app.state.data.storage_open() && eraser.is_none() && installer.is_none();
                 t.offer(offer, app.state.lang).and_then(|()| {
                     if t.zone != app.state.time_zone {
                         t.service.set_zone(skyward_ui::fmt::rules(app.state.time_zone).clone())?;

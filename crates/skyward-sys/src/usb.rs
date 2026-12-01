@@ -4,6 +4,7 @@
 
 use crate::{prop, set_prop, wait_prop};
 use anyhow::{ensure, Result};
+use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,14 +27,20 @@ pub fn set_mtp(on: bool) {
 }
 
 /// Ask init for `config` and wait until it is in place. Going to "none"
-/// also waits for adbd to be gone, so its function is free.
+/// also waits for the old processes and gadget links to be gone.
 pub fn set(config: &str, timeout: Duration) -> Result<()> {
     set_prop("sys.usb.config", config)?;
     wait_prop("sys.usb.state", config, timeout)?;
     if config == "none" {
         let start = Instant::now();
-        while !matches!(prop("init.svc.adbd").as_deref(), None | Some("stopped")) {
-            ensure!(start.elapsed() < timeout, "adbd still runs {} ms after the port went to none", timeout.as_millis());
+        let busy = || {
+            ["init.svc.adbd", "init.svc.fastbootd"].iter()
+                .any(|service| !matches!(prop(service).as_deref(), None | Some("stopped")))
+            || (prop("sys.usb.configfs").as_deref() == Some("1")
+                && ["f1", "f2"].iter().any(|link| fs::symlink_metadata(format!("/config/usb_gadget/g1/configs/b.1/{link}")).is_ok()))
+        };
+        while busy() {
+            ensure!(start.elapsed() < timeout, "the previous USB functions were not released in {} ms", timeout.as_millis());
             thread::sleep(Duration::from_millis(10));
         }
     }
