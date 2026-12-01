@@ -372,7 +372,16 @@ pub fn settings(cx: &Ctx) -> Frame {
     if let Some(r) = slider.below {
         out.push(Hit { rect: r, action: Action::Open(Screen::ScreenOff) });
     }
-    y = widgets::section(&mut c, t, f, slider.bottom, l.pick(["振动", "震動", "Vibration"]));
+    y = slider.bottom;
+    if s.supports_rotation {
+        y = widgets::section(&mut c, t, f, y, l.pick(["屏幕方向", "螢幕方向", "Screen orientation"]));
+        let rotation = widgets::list(&mut c, t, f, y, &[
+            Row::new(l.pick(["自动旋转", "自動旋轉", "Auto-rotate"])).trail(Trail::Switch(s.auto_rotate)),
+        ]);
+        out.extend(hits(&rotation.rows, &[Action::Toggle(Switch::AutoRotate)]));
+        y = rotation.bottom;
+    }
+    y = widgets::section(&mut c, t, f, y, l.pick(["振动", "震動", "Vibration"]));
     let below = Row::new(l.pick(["触摸振动", "觸控震動", "Touch vibration"])).trail(Trail::Switch(s.vibrate));
     let vibration = widgets::slider_card(&mut c, t, f, y, Caption::Vibrate, l.pick(["振动强度", "震動強度", "Vibration intensity"]), s.vibration, Some(below));
     out.push(Hit { rect: vibration.track, action: Action::Slider(Slider::Vibration) });

@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use procfs::process::{FDTarget, MMapPath, Process};
-use skyward_config::Service;
+use skyward_config::{SensorSetup, Service};
 use skyward_sys::ueventd;
 use skyward_vab::Mounted;
 use std::collections::{BTreeSet, HashMap};
@@ -41,6 +41,10 @@ const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 pub fn start(services: &[Service], libraries: Option<&Path>) -> Result<()> {
     let known = ueventd::accounts(&ueventd::PASSWD_FILES.iter().chain(&ueventd::GROUP_FILES).copied().collect::<Vec<_>>());
     for s in services {
+        let directory = Path::new(&s.path).file_name().is_some_and(|name| name == "servicemanager");
+        if directory && reachable() {
+            continue;
+        }
         if !Path::new(&s.path).is_file() {
             // A build of the hardware that lacks the program is no reason for
             // the programs after it to go unstarted.
@@ -61,6 +65,13 @@ pub fn start(services: &[Service], libraries: Option<&Path>) -> Result<()> {
         let waiting = s.clone();
         let name = Path::new(&s.path).file_name().map_or_else(|| s.path.clone(), |n| n.to_string_lossy().into_owned());
         thread::Builder::new().name(name).spawn(move || supervise(&s, &who)).context("start a supervising thread")?;
+        if directory {
+            let until = Instant::now() + READY_TIMEOUT;
+            while !reachable() {
+                ensure!(Instant::now() < until, "{} did not answer on /dev/binder", waiting.path);
+                thread::sleep(READY_POLL);
+            }
+        }
         ready(&waiting)?;
     }
     Ok(())
@@ -195,7 +206,7 @@ fn ready(s: &Service) -> Result<()> {
 fn supervise(s: &Service, who: &Credentials) -> ! {
     loop {
         let started = Instant::now();
-        let ended = match running(&s.path) {
+        let ended = match running_program(&s.path, s.loader.as_deref()) {
             Some(pid) => wait_for(pid).map(|()| format!("pid {pid}, left by an earlier recovery service, exited")),
             None => run(s, who),
         };
@@ -235,10 +246,35 @@ fn command(s: &Service, who: &Credentials) -> Command {
     if !s.libraries.is_empty() {
         cmd.env("LD_LIBRARY_PATH", s.libraries.join(":"));
     }
+    if s.sensor_setup == Some(SensorSetup::Registry) {
+        cmd.env("ADSP_LIBRARY_PATH", "/vendor/lib/rfsa/adsp;/vendor/dsp;/firmware/image");
+    }
+    let mounts: &[_] = match s.sensor_setup {
+        None => &[],
+        Some(SensorSetup::Mapper) => &[
+            (c"/skyward/run/sensor-firmware", c"/vendor/firmware_mnt"),
+            (c"/skyward/run/sensor-firmware/image", c"/vendor/firmware"),
+        ],
+        Some(SensorSetup::Registry) => &[(c"/skyward/run/sensor-persist", c"/mnt/vendor/persist")],
+    };
     let who = who.clone();
     // Only system calls run between the fork and the exec, on what was
     // worked out before it.
-    unsafe { cmd.pre_exec(move || who.take_on()) };
+    unsafe { cmd.pre_exec(move || {
+        if !mounts.is_empty() {
+            if libc::unshare(libc::CLONE_NEWNS) != 0
+                || libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), libc::MS_PRIVATE | libc::MS_REC, std::ptr::null()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            for (from, to) in mounts {
+                if libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        who.take_on()
+    }) };
     cmd
 }
 
@@ -329,9 +365,22 @@ pub fn reachable() -> bool {
 
 /// A process already running `path`.
 pub fn running(path: &str) -> Option<u32> {
+    running_program(path, None)
+}
+
+fn running_program(path: &str, loader: Option<&str>) -> Option<u32> {
     fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
         let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-        (fs::read_link(e.path().join("exe")).ok()? == Path::new(path)).then_some(pid)
+        let executable = fs::read_link(e.path().join("exe")).ok()?;
+        if executable == Path::new(path) {
+            return Some(pid);
+        }
+        let loader = loader?;
+        if fs::canonicalize(loader).ok()? != executable {
+            return None;
+        }
+        let command = fs::read(e.path().join("cmdline")).ok()?;
+        command.split(|byte| *byte == 0).nth(1).is_some_and(|arg| arg == path.as_bytes()).then_some(pid)
     })
 }
 

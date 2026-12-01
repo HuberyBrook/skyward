@@ -5,6 +5,7 @@ use crate::haptics::Haptics;
 use crate::relabel;
 use crate::input::{monotonic_ms, Event, Inputs};
 use crate::merge;
+use crate::orientation::Sensor;
 use crate::partwork;
 use crate::pty;
 use crate::readings::{Reading, Readings};
@@ -41,6 +42,7 @@ use skyward_ui::app::{
     INSTALL_UNFINISHED, USB_DRIVE,
 };
 use skyward_ui::settings::Keeper;
+use skyward_ui::rotation::Rotation;
 use skyward_ui::surface::kms::KmsSurface;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
 use skyward_vab::{Merge, Standing};
@@ -1043,6 +1045,16 @@ fn wait(fds: &[i32], timeout_ms: i32) -> Result<()> {
     Ok(())
 }
 
+fn present(surface: &mut KmsSurface, screen: &Canvas, rotation: Rotation, native: &mut Option<Canvas>) -> Result<()> {
+    if rotation == Rotation::Native {
+        return surface.present(screen);
+    }
+    let (w, h) = surface.size();
+    let out = native.get_or_insert_with(|| Canvas::new(w, h));
+    rotation.paint(screen, out);
+    surface.present(out)
+}
+
 /// Run the pages. What `request`, read from misc, asks for decides the
 /// first of them; asking for nothing, they start at `start`.
 pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, start: Screen, dump: Option<&Path>) -> Result<()> {
@@ -1061,7 +1073,7 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
     // says so in the kernel log; the panel reports nothing until then. Read
     // that line so the note goes as soon as the panel is really up, without
     // waiting for a finger.
-    let mut firmware_watch = FirmwareWatch::open();
+    let mut firmware_watch = (!cfg.touch.firmware.is_empty()).then(FirmwareWatch::open).flatten();
     let mut firmware_written = false;
     let mut firmware_at = Instant::now();
     // adbd and fastbootd ask over it to go over to fastboot and back.
@@ -1094,6 +1106,7 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
     let kept = settings::read()?;
     let locale = request.locale.as_deref().or(info.locale.as_deref());
     let named = locale.map(Lang::for_locale).transpose()?;
+    app.state.supports_rotation = cfg.orientation.is_some();
     app.take_settings(kept.settings(), named);
     let mut keeper = Keeper::new(&kept);
     skyward_sys::kmsg(&format!(
@@ -1117,7 +1130,12 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
     // after each change; why they cannot be read is the page's to say.
     let mounts = || read_mounts(&cfg.services).map_err(|e| format!("{e:#}"));
 
-    let mut screen = Canvas::new(w, h);
+    let mut rotation = app.rotation();
+    let (logical_w, logical_h) = rotation.size(w, h);
+    app.resize(logical_w, logical_h);
+    let mut screen = Canvas::new(logical_w, logical_h);
+    let mut native = None;
+    let mut orientation = cfg.orientation.as_ref().map(Sensor::new);
     // A page sliding over another draws on three screens' worth of canvas
     // besides the panel's: made ready now, the first slide finds them so.
     Canvas::keep_ready(w, h, 3);
@@ -1386,6 +1404,22 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
     let mut drive_at = Instant::now();
     loop {
         let now = monotonic_ms();
+        if let Some(sensor) = &mut orientation {
+            if let Some(direction) = sensor.read(app.rotation_enabled(), now) {
+                app.follow_rotation(direction);
+            }
+        }
+        if app.rotation() != rotation {
+            rotation = app.rotation();
+            let (logical_w, logical_h) = rotation.size(w, h);
+            app.resize(logical_w, logical_h);
+            screen = Canvas::new(logical_w, logical_h);
+            let (rows, cols) = app.term_size(&fonts);
+            app.term_resized(rows, cols);
+            if let Some(shell) = &mut shell {
+                shell.resize(rows, cols)?;
+            }
+        }
         if leave_at.is_some_and(|at| now >= at) {
             leave_at = None;
             power(leave)?;
@@ -1397,12 +1431,9 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
                 app.touchscreen_missing();
             }
         }
-        // A panel that has come up stays silent until its firmware is written
-        // and its controller started: say so until the driver says the
-        // firmware is written or a touch arrives, and stop saying it if
-        // neither happens.
+        // NT36532 can register its evdev node before the controller runs.
+        // Repaint when the controller logs success, even without input.
         if !firmware_written
-            && started.elapsed() < Duration::from_secs(40)
             && firmware_at.elapsed() >= Duration::from_millis(250)
         {
             firmware_at = Instant::now();
@@ -1410,10 +1441,8 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
                 firmware_written = watch.written();
             }
         }
-        let waking = inputs.has_panel() && !inputs.touch_ready() && !firmware_written;
-        if waking && started.elapsed() < Duration::from_secs(40) {
-            app.touch_waking(now);
-        }
+        let ready = inputs.has_panel() && (firmware_written || firmware_watch.is_none());
+        app.set_touch_starting(!ready && (inputs.has_panel() || !touch_known));
         for fx in app.tick(now) {
             match fx {
                 Effect::Haptic => {
@@ -1475,7 +1504,7 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
             if app.take_dirty() || !surface.is_on() || !lit {
                 let t0 = Instant::now();
                 app.compose(&mut screen, &fonts, &info, &shown_clock, now);
-                surface.present(&screen)?;
+                present(&mut surface, &screen, rotation, &mut native)?;
                 eprintln!("frame {:?} in {} ms", app.screen(), t0.elapsed().as_millis());
                 if let Some(path) = dump {
                     fs::write(path, &screen.data).with_context(|| format!("write {}", path.display()))?;
@@ -1489,7 +1518,7 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
             // to 0 and the display off, so an OLED that floors the backlight
             // above zero rather than cutting it shows nothing as it goes off.
             screen.data.fill(0);
-            surface.present(&screen)?;
+            present(&mut surface, &screen, rotation, &mut native)?;
             surface.settle()?;
             blanked = true;
             lit = false;
@@ -1615,7 +1644,9 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
             fds.push(s.fd());
         }
         fds.push(readings.fd());
-        wait(&fds, timeout)?;
+        if let Some(fd) = orientation.as_ref().and_then(Sensor::fd) { fds.push(fd); }
+        let waiting_for_firmware = !firmware_written && firmware_watch.is_some();
+        wait(&fds, if waiting_for_firmware && panel.is_some() { timeout.min(250) } else { timeout })?;
         let now = monotonic_ms();
         for slept in sleeper.slept() {
             match slept {
@@ -2150,7 +2181,7 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
                     skyward_sys::kmsg(&format!("asked on the recovery socket: {asked:?}"))?;
                     answer(asked, fastboot)
                 }
-                Incoming::Input(Event::Touch(t, at)) => app.touch(t, &fonts, at),
+                Incoming::Input(Event::Touch(t, at)) => app.touch(rotation.touch(t, w, h), &fonts, at),
                 Incoming::Input(Event::Key(k, true)) => app.key(k, now),
                 Incoming::Input(Event::Key(k, false)) => app.key_up(k, now),
             };
@@ -2714,7 +2745,7 @@ impl FirmwareWatch {
     fn written(&mut self) -> bool {
         use std::io::Read;
         let mut buf = [0u8; 8192];
-        loop {
+        for _ in 0..512 {
             match self.log.read(&mut buf) {
                 Ok(0) => return false,
                 Ok(n) => {
@@ -2722,10 +2753,10 @@ impl FirmwareWatch {
                         return true;
                     }
                 }
-                // Nothing new has been logged, or the log cannot be read:
-                // either way the firmware has not been said to be written.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted || e.raw_os_error() == Some(libc::EPIPE) => continue,
                 Err(_) => return false,
             }
         }
+        false
     }
 }

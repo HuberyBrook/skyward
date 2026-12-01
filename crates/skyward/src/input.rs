@@ -312,13 +312,6 @@ impl Inputs {
         self.panel.is_some()
     }
 
-    /// Whether the panel has reported a touch yet. A panel that has just come
-    /// up stays silent until its firmware is written and its controller
-    /// started, so the pages cannot be worked with the finger until then.
-    pub fn touch_ready(&self) -> bool {
-        self.touch_seen
-    }
-
     /// Readable while a device has something queued, or /dev/input changed.
     pub fn fd(&self) -> RawFd {
         self.wakeful.fd()

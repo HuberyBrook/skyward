@@ -921,8 +921,8 @@ pub fn toast(c: &mut Canvas, t: &Theme, f: &Fonts, text: &str) {
     let w = c.text_width(&f.heading, text, px) + m.dp(40.0);
     let h = m.dp(44.0);
     let (x, y) = ((m.w as f32 - w) / 2.0, m.h as f32 - m.dp(120.0));
-    c.fill_round_rect(x, y, w, h, h / 2.0, Rgba::rgb(30, 30, 30).with_alpha(235));
-    c.text_center(&f.heading, text, m.w as f32 / 2.0, y + h / 2.0, px, Rgba::rgb(255, 255, 255));
+    c.fill_round_rect(x, y, w, h, h / 2.0, t.pal.popup);
+    c.text_center(&f.heading, text, m.w as f32 / 2.0, y + h / 2.0, px, t.pal.text);
 }
 
 /// The home page's search bar in `r`, at `level` of its strength, without

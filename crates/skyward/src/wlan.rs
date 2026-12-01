@@ -696,12 +696,25 @@ fn place(file: &Firmware) -> Result<()> {
     let bytes = match &file.partition {
         None => fs::read(&file.path).with_context(|| format!("read {}", file.path))?,
         Some(partition) => {
+            let device = Path::new(skyward_block::BY_NAME).join(partition);
+            let mounted = || skyward_block::mount::points_of(skyward_block::devnum(&device)?);
+            let read = |at: &Path| fs::read(at.join(&file.path)).with_context(|| format!("read {} at {}", file.path, at.display()));
+            // Persist may already be mounted by fstab for the TEE. Read that
+            // filesystem in place and leave its mount and options alone.
+            if let Some(at) = mounted()?.first() {
+                return fs::write(&to, read(at)?).with_context(|| format!("write {}", to.display()));
+            }
             let at = Path::new(PARTITIONS).join(partition);
             fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-            skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
-            let read = fs::read(at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
+            if let Err(error) = skyward_block::mount::mount_ro(&device, &at) {
+                if let Some(existing) = mounted()?.first() {
+                    return fs::write(&to, read(existing)?).with_context(|| format!("write {}", to.display()));
+                }
+                return Err(error);
+            }
+            let bytes = read(&at);
             skyward_block::mount::umount(&at)?;
-            read?
+            bytes?
         }
     };
     fs::write(&to, bytes).with_context(|| format!("write {}", to.display()))

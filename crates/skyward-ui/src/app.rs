@@ -544,6 +544,7 @@ pub enum Slider {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
     Vibrate,
+    AutoRotate,
     /// Offer internal storage to a computer over USB.
     FileTransfer,
     /// Compress a backup.
@@ -1582,6 +1583,9 @@ pub struct State {
     pub language_chosen: bool,
     pub dark: bool,
     pub brightness: f32,
+    pub supports_rotation: bool,
+    pub auto_rotate: bool,
+    pub rotation: crate::rotation::Rotation,
     /// How long the screen stays on with nothing touched, by its place in
     /// [`SCREEN_OFF`].
     pub screen_off: usize,
@@ -1759,6 +1763,9 @@ impl Default for State {
             language_chosen: false,
             dark: false,
             brightness: SLIDER_START,
+            supports_rotation: false,
+            auto_rotate: true,
+            rotation: crate::rotation::Rotation::Native,
             // Two minutes.
             screen_off: 3,
             time_zone: 0,
@@ -2643,6 +2650,7 @@ pub struct App {
     /// The About page field's dither, made for the screen once.
     dither: Option<glow::Dither>,
     toast: Option<(String, u64)>,
+    touch_starting: bool,
     drag: Drag,
     tracker: Tracker,
     /// The page gliding on after a flick.
@@ -2670,6 +2678,7 @@ pub struct App {
     /// while other pages show.
     term: Option<Term>,
     display_on: bool,
+    touching: bool,
     /// When the screen was last touched or a key pressed; set on the first
     /// tick, so the time before the UI started does not count.
     active: Option<u64>,
@@ -2756,6 +2765,7 @@ impl App {
             unsaved_warned: None,
             dither: None,
             toast: None,
+            touch_starting: false,
             drag: Drag::Idle,
             tracker: Tracker::default(),
             fling: None,
@@ -2769,6 +2779,7 @@ impl App {
             glow: None,
             term: None,
             display_on: true,
+            touching: false,
             active: None,
             woke_at: None,
             bright: full_brightness(),
@@ -2801,6 +2812,38 @@ impl App {
     /// leading corners of a page sliding over another.
     pub fn set_screen_corners(&mut self, radius: f32) {
         self.corners = radius;
+    }
+
+    pub fn rotation(&self) -> crate::rotation::Rotation {
+        if self.state.supports_rotation && self.screen() != Screen::Fastboot {
+            self.state.rotation
+        } else {
+            crate::rotation::Rotation::Native
+        }
+    }
+
+    pub fn follow_rotation(&mut self, rotation: crate::rotation::Rotation) {
+        if self.rotation_enabled() && !self.touching {
+            self.state.rotation = rotation;
+        }
+    }
+
+    pub fn rotation_enabled(&self) -> bool {
+        self.state.supports_rotation && self.state.auto_rotate && self.display_on && self.screen() != Screen::Fastboot
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if (self.w, self.h) != (w, h) {
+            self.w = w;
+            self.h = h;
+            self.turn = None;
+            self.backdrop = None;
+            self.fling = None;
+            self.refresh();
+            self.spare.clear();
+        } else {
+            self.redraw();
+        }
     }
 
     pub fn theme(&self) -> Theme {
@@ -3192,6 +3235,7 @@ impl App {
         self.darkening = self.panel(now);
         self.curtain.set(false, now);
         self.display_on = false;
+        self.touching = false;
         self.bright = full_brightness();
         match std::mem::replace(&mut self.drag, Drag::Idle) {
             Drag::Confirm { .. } => {
@@ -3343,6 +3387,13 @@ impl App {
     pub fn term_started(&mut self, rows: u16, cols: u16) {
         self.term = Some(Term::new(rows, cols));
         self.refresh();
+    }
+
+    pub fn term_resized(&mut self, rows: u16, cols: u16) {
+        if let Some(term) = &mut self.term {
+            term.resize(rows, cols);
+            self.refresh();
+        }
     }
 
     /// What the shell wrote.
@@ -4381,6 +4432,8 @@ impl App {
         widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
         if let Some((text, _)) = &self.toast {
             widgets::toast(out, &t, f, text);
+        } else if self.touch_starting {
+            widgets::toast(out, &t, f, self.state.lang.pick(pages::TOUCH_WAKING));
         }
         match self.drag {
             Drag::Edge { start, from_left, armed, x, cy } => {
@@ -4651,6 +4704,8 @@ impl App {
         widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
         if let Some((text, _)) = &self.toast {
             widgets::toast(out, &t, f, text);
+        } else if self.touch_starting {
+            widgets::toast(out, &t, f, self.state.lang.pick(pages::TOUCH_WAKING));
         }
     }
 
@@ -5166,6 +5221,7 @@ impl App {
             Action::Toggle(switch) => {
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
+                    Switch::AutoRotate => &mut self.state.auto_rotate,
                     Switch::FileTransfer => &mut self.state.file_transfer,
                     Switch::Compress => &mut self.state.compress,
                     Switch::Verify => &mut self.state.verify,
@@ -5959,6 +6015,11 @@ impl App {
     }
 
     pub fn touch(&mut self, ev: Touch, f: &Fonts, now: u64) -> Vec<Effect> {
+        match ev {
+            Touch::Down(..) => self.touching = true,
+            Touch::Up => self.touching = false,
+            Touch::Move(..) => {},
+        }
         // A finger on the dark panel lights nothing, as on the phone's own
         // system, where the power key lights it.
         if !self.display_on {
@@ -6267,18 +6328,11 @@ impl App {
         self.dirty = true;
     }
 
-    /// The panel has come up but not reported yet, so the pages cannot be
-    /// worked with the finger for a moment longer: say so, keeping the word
-    /// on screen until the first touch arrives.
-    pub fn touch_waking(&mut self, now: u64) {
-        let text = self.state.lang.pick(pages::TOUCH_WAKING);
-        match &self.toast {
-            // Still up and good for a while: nothing to redraw.
-            Some((said, at)) if said.as_str() == text && now + 500 < *at => {}
-            _ => {
-                self.toast = Some((text.to_string(), now + TOAST_MS));
-                self.dirty = true;
-            }
+    /// The startup notice follows readiness, independently of other toasts.
+    pub fn set_touch_starting(&mut self, starting: bool) {
+        if self.touch_starting != starting {
+            self.touch_starting = starting;
+            self.dirty = true;
         }
     }
 
@@ -7050,6 +7104,18 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn touch_startup_can_clear_without_a_touch_or_clearing_another_toast() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.take_dirty();
+        app.set_touch_starting(true);
+        assert!(app.touch_starting && app.take_dirty());
+        app.toast = Some(("saved".into(), 1000));
+        app.set_touch_starting(false);
+        assert!(!app.touch_starting && app.take_dirty());
+        assert_eq!(app.toast.as_ref().map(|notice| notice.0.as_str()), Some("saved"));
+    }
+
     use super::*;
     use crate::color::over;
     use crate::fmt;

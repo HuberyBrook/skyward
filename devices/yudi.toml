@@ -55,6 +55,14 @@ partition = "modem"
 [partitions]
 mounted = ["persist"]
 
+# Qualcomm SSC. Verify these initial axes with all four tablet orientations.
+[orientation]
+remoteproc = "slpi"
+firmware = ["slpir.jsn", "slpius.jsn"]
+modules = ["qrtr", "qrtr-smd", "qcom-q6v5-pas", "sensors_ssc", "frpc_adsprpc"]
+swap_xy = true
+flip_x = true
+
 # 触摸坐标：面板与系统持有方向差 90°。
 # 这块面板原生是 2880x1800（横屏），DRM mode 也是 2880x1800x120vid，
 # 但 HyperOS 用 ORIENTATION_270 把它当竖屏 1800x2880 用，触摸驱动随之按
@@ -173,9 +181,9 @@ groups = ["root", "system", "wakelock", "graphics"]
 [[service]]
 path = "/mnt/system/system/bin/servicemanager"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
-user = "root"
-groups = ["root"]
+libraries = ["/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64"]
+user = "system"
+groups = ["system", "readproc"]
 
 [[service]]
 path = "/mnt/system_ext/bin/hwservicemanager"
@@ -198,6 +206,7 @@ groups = ["system", "readproc"]
 path = "/vendor/bin/qseecomd"
 loader = "/system/bin/bootstrap/linker64"
 libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
+ready_property = "vendor.sys.listeners.registered"
 user = "root"
 groups = ["root", "drmrpc"]
 
@@ -229,6 +238,24 @@ libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/li
 ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 user = "system"
 groups = ["system"]
+
+[[service]]
+path = "/vendor/bin/pd-mapper"
+sensor_setup = "mapper"
+loader = "/system/bin/bootstrap/linker64"
+libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
+user = "system"
+groups = ["system"]
+
+[[service]]
+path = "/vendor/bin/sscrpcd"
+args = ["sensorspd"]
+sensor_setup = "registry"
+loader = "/system/bin/bootstrap/linker64"
+libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
+user = "system"
+groups = ["system", "wakelock"]
+capabilities = ["BLOCK_SUSPEND"]
 
 # WLAN：QCA6490。
 # 决定性证据：开机后 /sys/module/ 下只有 qca6490（以及 btqca），没有 qca6750；

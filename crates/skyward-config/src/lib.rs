@@ -55,6 +55,8 @@ pub struct DeviceConfig {
     #[serde(default)]
     pub touch: Touch,
     #[serde(default)]
+    pub orientation: Option<Orientation>,
+    #[serde(default)]
     pub partitions: Partitions,
     /// Where the firmware the phone's drivers ask for is, on phones whose
     /// recovery leaves it out of their reach.
@@ -140,6 +142,22 @@ pub struct Wlan {
 pub struct Write {
     pub path: String,
     pub value: String,
+}
+
+/// Qualcomm SSC axes relative to the native display.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Orientation {
+    pub remoteproc: String,
+    pub firmware: Vec<String>,
+    #[serde(default)]
+    pub modules: Vec<String>,
+    #[serde(default)]
+    pub swap_xy: bool,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
 }
 
 /// The partition holding the firmware images of a phone's processors and
@@ -362,6 +380,9 @@ pub struct Partitions {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Service {
     pub path: String,
+    /// Give a Qualcomm sensor service its private RAM-backed inputs.
+    #[serde(default)]
+    pub sensor_setup: Option<SensorSetup>,
     /// What the program is given after its own path, as init gives a
     /// service the words after its path.
     #[serde(default)]
@@ -424,6 +445,13 @@ pub struct Service {
     /// names it: it keeps these alone, through its change of user.
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorSetup {
+    Mapper,
+    Registry,
 }
 
 /// The kernel's capabilities, by the names init's capabilities lines give
@@ -537,6 +565,13 @@ impl DeviceConfig {
 
     pub fn parse(text: &str) -> Result<Self> {
         let cfg: DeviceConfig = toml::from_str(text).context("parse device config")?;
+        if let Some(orientation) = &cfg.orientation {
+            ensure!(!orientation.remoteproc.is_empty(), "[orientation] remoteproc must name the sensor processor");
+            for file in &orientation.firmware {
+                ensure!(Path::new(file).file_name().is_some_and(|name| name == file.as_str()) && file.ends_with(".jsn"),
+                    "[orientation] {file} must be a firmware metadata filename");
+            }
+        }
         for log in &cfg.wipe.logs {
             let path = Path::new(log);
             let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));

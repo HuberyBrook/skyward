@@ -17,6 +17,8 @@ mod haptics;
 mod input;
 #[cfg(target_os = "android")]
 mod merge;
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod orientation;
 #[cfg(target_os = "android")]
 mod partwork;
 #[cfg(target_os = "android")]
@@ -593,6 +595,19 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
     let libraries = secure::libraries().context("open the installed system's libraries")?;
     if let Some(dir) = &libraries {
         skyward_sys::kmsg(&format!("the phone's own libraries are at {}", dir.display()))?;
+    }
+    let (sensors, services): (Vec<_>, Vec<_>) = services.into_iter().partition(|s| s.sensor_setup.is_some());
+    if let Some(config) = cfg.orientation.as_ref().filter(|_| !sensors.is_empty()) {
+        let start = || -> Result<()> {
+            let dirs = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+            let modules: Vec<_> = config.modules.iter().filter(|name| dirs.iter().any(|dir| dir.join(format!("{name}.ko")).is_file())).cloned().collect();
+            skyward_modules::load(&dirs, &modules)?;
+            orientation::prepare(config)?;
+            services::start(&sensors, libraries.as_deref())
+        };
+        if let Err(error) = start() {
+            let _ = skyward_sys::kmsg(&format!("SSC startup failed: {error:#}"));
+        }
     }
     services::start(&services, libraries.as_deref()).context("start the phone's own programs")?;
     agree_on_the_notes_key(&registering)
