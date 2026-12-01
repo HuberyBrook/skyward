@@ -2707,7 +2707,7 @@ pub fn run(cfg: &DeviceConfig, font: &Path, mono: &Path, request: bcb::Request, 
 fn hubery_touch_ready() -> bool {
     let Ok(devices) = fs::read_dir("/sys/bus/spi/drivers/hubery-NVT-ts") else { return false };
     devices.flatten().any(|device| {
-        fs::read_to_string(device.path().join("diagnostic_status")).is_ok_and(|status| {
+        fs::read_to_string(device.path().join("hubery_touch/diagnostic_status")).is_ok_and(|status| {
             ["awake=1", "bus_suspended=0", "irq_enabled=1", "last_fw_error=0"].iter()
                 .all(|expected| status.split_whitespace().any(|field| field == *expected))
         })
