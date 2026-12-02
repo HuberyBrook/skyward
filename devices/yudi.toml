@@ -150,6 +150,15 @@ paths = [
     "/proc/tp_lockdown_info",
 ]
 
+[[owners]]
+user = "root"
+group = "wakelock"
+mode = 0o660
+paths = [
+    "/sys/power/wake_lock",
+    "/sys/power/wake_unlock",
+]
+
 # 内核 post_boot：配置 CPU/GPU/温控等平台参数。
 # 已确认：/vendor/etc/init/hw/init.qti.kernel.rc:166 定义
 #   service kernel-post-boot /vendor/bin/sh /vendor/bin/init.kernel.post_boot.sh

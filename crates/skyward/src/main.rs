@@ -646,8 +646,12 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
             let dirs = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
             let modules: Vec<_> = config.modules.iter().filter(|name| module_exists(&dirs, name)).cloned().collect();
             skyward_modules::load(&dirs, &modules)?;
-            let _ = skyward_sys::ueventd::apply();
             orientation::prepare(config)?;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !Path::new("/dev/adsprpc-smd").exists() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let _ = skyward_sys::ueventd::apply();
             services::start(&sensors, libraries.as_deref())
         };
         if let Err(error) = start() {

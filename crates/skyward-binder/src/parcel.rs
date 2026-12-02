@@ -1,9 +1,22 @@
 use anyhow::{bail, Context, Result};
 
 /// The mark libbinder writes into every call header. Both ends have to agree
-/// on it: it tells apart the copies of libbinder a phone carries, and the one
-/// the recovery's own programs are built from is the recovery copy.
+/// on it: it tells apart the copies of libbinder a phone carries. A recovery
+/// that ships its own servicemanager uses the recovery copy (`RECO`); one that
+/// runs the installed system's servicemanager uses the system copy (`SYST`).
 const HEADER: i32 = i32::from_be_bytes(*b"RECO");
+#[cfg(target_os = "android")]
+const SYSTEM_HEADER: i32 = i32::from_be_bytes(*b"SYST");
+#[cfg(target_os = "android")]
+const RECOVERY_DIRECTORY: &str = "/system/bin/servicemanager";
+
+fn call_header() -> i32 {
+    #[cfg(target_os = "android")]
+    if !std::path::Path::new(RECOVERY_DIRECTORY).exists() {
+        return SYSTEM_HEADER;
+    }
+    HEADER
+}
 
 /// Strict mode gathers violations rather than acting on them; a caller with
 /// no policy of its own still sets that bit.
@@ -50,7 +63,7 @@ impl Parcel {
         let mut p = Parcel::default();
         p.i32(STRICT_MODE_PENALTY_GATHER);
         p.i32(UNSET_WORK_SOURCE);
-        p.i32(HEADER);
+        p.i32(call_header());
         p.string(interface);
         p
     }
