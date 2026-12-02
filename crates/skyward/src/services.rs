@@ -5,7 +5,7 @@ use skyward_sys::ueventd;
 use skyward_vab::Mounted;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -223,7 +223,35 @@ fn supervise(s: &Service, who: &Credentials) -> ! {
 
 /// Start the program and wait for it to end.
 fn run(s: &Service, who: &Credentials) -> Result<String> {
-    let mut child = command(s, who).spawn().with_context(|| format!("start {}", s.path))?;
+    let mut cmd = command(s, who);
+    if s.loader.is_some() || s.ready_service.is_some() || s.ready_hardware_service.is_some() {
+        cmd.stderr(Stdio::piped());
+    }
+    let mut child = cmd.spawn().with_context(|| format!("start {}", s.path))?;
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut buf = [0; 768];
+        let mut remaining = 4096;
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min(remaining);
+                    if take > 0 {
+                        let text = String::from_utf8_lossy(&buf[..take]);
+                        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                            let _ = skyward_sys::kmsg(&format!("{} stderr: {line}", s.path));
+                        }
+                        remaining -= take;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("read {} stderr: {e}", s.path));
+                    break;
+                }
+            }
+        }
+    }
     let status = child.wait().context("wait for it")?;
     Ok(format!("pid {} ended: {status}", child.id()))
 }

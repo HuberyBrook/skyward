@@ -567,6 +567,16 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
     for path in load_configured_modules(cfg).context("load the configured kernel modules")? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
+    if cfg.device.codename == "yudi" && (!Path::new("/dev/qseecom").exists() || !Path::new("/dev/smcinvoke").exists()) {
+        for name in ["qseecom_dlkm", "smcinvoke_dlkm"] {
+            if let Err(error) = load_modules(cfg, &[name.into()]) {
+                let _ = skyward_sys::kmsg(&format!("yudi: load {name} for the key services: {error:#}"));
+            }
+        }
+        let _ = skyward_sys::ueventd::apply();
+        let _ = skyward_sys::kmsg(&format!("yudi: secure devices qseecom={}, smcinvoke={}",
+            Path::new("/dev/qseecom").exists(), Path::new("/dev/smcinvoke").exists()));
+    }
     if !cfg.owners.is_empty() {
         let handed = hand_over(&cfg.owners).context("hand the phone's own files to their accounts")?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
@@ -738,6 +748,55 @@ fn mount_firmware(partition: &str) -> Result<()> {
 #[cfg(target_os = "android")]
 const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
 
+/// Recovery's first-stage list normally brings up these drivers. If it
+/// has not done so, use the copy in vendor_boot before asking for USB.
+/// Fastbootd must be able to do this without mounting super.
+#[cfg(target_os = "android")]
+fn prepare_yudi_usb(fastboot: bool) -> Result<()> {
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    let controller = skyward_sys::prop("sys.usb.controller")
+        .filter(|name| !name.is_empty())
+        .or_else(|| skyward_sys::prop("ro.boot.usbcontroller").filter(|name| !name.is_empty()))
+        .unwrap_or_else(|| "a600000.dwc3".into());
+    let udc = Path::new("/sys/class/udc").join(&controller);
+    let dir = skyward_modules::source_dir("vendor_boot")?;
+    let display = Path::new("/dev/dri/card0");
+    let mut modules = Vec::new();
+    if !udc.exists() {
+        modules.extend(["i2c-msm-geni", "repeater-i2c-eusb2", "phy-msm-snps-eusb2", "dwc3-msm"]);
+    }
+    if fastboot && !display.exists() {
+        modules.push("msm_drm");
+    }
+    for name in modules {
+        if let Err(error) = skyward_modules::load(std::slice::from_ref(&dir), &[name.to_owned()]) {
+            let _ = skyward_sys::kmsg(&format!("yudi: load {name} from vendor_boot: {error:#}"));
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    let mode = Path::new("/sys/bus/platform/devices/a600000.ssusb/mode");
+    let mut retried = false;
+    while Instant::now() < until {
+        if udc.exists() && (!fastboot || display.exists()) {
+            if skyward_sys::prop("sys.usb.controller").as_deref() != Some(controller.as_str()) {
+                skyward_sys::set_prop("sys.usb.controller", &controller)?;
+            }
+            return skyward_sys::kmsg(&format!("yudi: USB controller {controller} is ready"));
+        }
+        if !udc.exists() && mode.exists() && !retried {
+            retried = true;
+            let _ = std::fs::write(mode, "idle");
+            if let Err(error) = std::fs::write(mode, "peripheral") {
+                let _ = skyward_sys::kmsg(&format!("yudi: set USB peripheral role: {error}"));
+            }
+        }
+        sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!("yudi: UDC {} ready={}, display ready={}", udc.display(), udc.exists(), display.exists());
+}
+
 /// Set each of [`BUILD_VERSION`] to the installed system's value. An earlier
 /// run of the recovery service may have set it already, and init sets such
 /// a property only once.
@@ -770,6 +829,16 @@ fn recovery() -> Result<()> {
         std::fs::set_permissions(skyward_sys::RUN, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("open {} to the recovery's other users", skyward_sys::RUN))?;
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
+        let misc = bcb::misc();
+        let message = bcb::read(&misc)?;
+        let request = message.request();
+        let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+        #[cfg(target_os = "android")]
+        if cfg.device.codename == "yudi" {
+            if let Err(error) = prepare_yudi_usb(request.work == bcb::Work::Fastboot) {
+                let _ = skyward_sys::kmsg(&format!("USB startup: {error:#}"));
+            }
+        }
         // A recovery that ended with a function of its own in the port took
         // the port with it; going through "none" takes that function off.
         if matches!(skyward_sys::prop("sys.usb.state").as_deref(), Some("mtp,adb" | "fastboot" | "sideload")) {
@@ -780,13 +849,9 @@ fn recovery() -> Result<()> {
         if let Err(error) = skyward_sys::set_prop("sys.usb.config", "adb") {
             let _ = skyward_sys::kmsg(&format!("start adb: {error:#}"));
         }
-        let misc = bcb::misc();
-        let message = bcb::read(&misc)?;
-        let request = message.request();
         if !request.work.lasts() {
             bcb::clear(&misc)?;
         }
-        let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
         skyward_sys::kmsg(&format!(
             "{} {} recovery up, misc command {:?} args {:?}, asking for {:?}",
             cfg.device.codename,

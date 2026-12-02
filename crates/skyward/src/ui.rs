@@ -280,9 +280,15 @@ fn plug(app: &mut App, was: &Option<skyward_info::Battery>, is: &Option<skyward_
 
 /// How far a computer has the USB port, as the port's controller tells.
 fn usb_link() -> Result<UsbLink> {
-    let controller = skyward_sys::prop("sys.usb.controller").context("init names no USB controller")?;
+    let Some(controller) = skyward_sys::prop("sys.usb.controller").filter(|name| !name.is_empty()) else {
+        return Ok(UsbLink::Connecting);
+    };
     let path = Path::new("/sys/class/udc").join(controller).join("state");
-    let state = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let state = match fs::read_to_string(&path) {
+        Ok(state) => state,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(UsbLink::Connecting),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
     Ok(match state.trim() {
         "configured" => UsbLink::Connected,
         "not attached" => UsbLink::Unplugged,
