@@ -797,6 +797,81 @@ fn prepare_yudi_usb(fastboot: bool) -> Result<()> {
     anyhow::bail!("yudi: UDC {} ready={}, display ready={}", udc.display(), udc.exists(), display.exists());
 }
 
+/// Init can publish "adb" even when writing g1/UDC failed. Check the
+/// controller's owner and the gadget itself, with or without a cable.
+#[cfg(target_os = "android")]
+fn start_yudi_adb() -> Result<()> {
+    use std::fs;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    const GADGET: &str = "/config/usb_gadget/g1/UDC";
+    const ADB_LINK: &str = "/config/usb_gadget/g1/configs/b.1/f1";
+    const ROLE: &str = "/sys/bus/platform/devices/a600000.ssusb/mode";
+    let read = |path: &Path| match fs::read_to_string(path) {
+        Ok(value) => Ok(value.trim().to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let controller = skyward_sys::prop("sys.usb.controller").filter(|name| !name.is_empty()).context("init names no USB controller")?;
+    let udc = Path::new("/sys/class/udc").join(&controller);
+    let owner = udc.join("function");
+    let binding = Path::new(GADGET);
+    let role = Path::new(ROLE);
+
+    for attempt in 1..=2 {
+        skyward_sys::set_prop("sys.usb.config", "adb")?;
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            if read(binding)? == controller
+                && read(&owner)? == "g1"
+                && fs::read_link(ADB_LINK).is_ok_and(|link| link.ends_with("ffs.adb"))
+                && skyward_sys::prop("init.svc.adbd").as_deref() == Some("running")
+            {
+                return skyward_sys::kmsg(&format!("yudi: adb gadget bound to {controller} on attempt {attempt}"));
+            }
+            sleep(Duration::from_millis(50));
+        }
+        let function = read(&owner)?;
+        skyward_sys::kmsg(&format!(
+            "yudi: adb bind attempt {attempt}: controller={controller} present={} owner={function:?} g1={:?} role={:?} ffs={:?} adbd={:?}",
+            udc.exists(),
+            read(binding)?,
+            read(role)?,
+            skyward_sys::prop("sys.usb.ffs.ready"),
+            skyward_sys::prop("init.svc.adbd"),
+        ))?;
+        // Have init stop adbd and remove f1/f2 before trying again. Never
+        // reset a controller that belongs to another gadget or is a host.
+        skyward_sys::usb::set("none", Duration::from_secs(3))?;
+        if attempt == 1 {
+            anyhow::ensure!(read(binding)?.is_empty(), "g1 did not release its USB controller");
+            let function = read(&owner)?;
+            let mode = read(role)?;
+            anyhow::ensure!(function.is_empty(), "{controller} is owned by {function}");
+            anyhow::ensure!(mode != "host", "{controller} is in host mode");
+            if mode == "peripheral" {
+                fs::write(role, "idle").with_context(|| format!("reset the role at {ROLE}"))?;
+                let until = Instant::now() + Duration::from_secs(2);
+                while read(role)? != "none" {
+                    anyhow::ensure!(Instant::now() < until, "{controller} did not finish leaving peripheral mode");
+                    sleep(Duration::from_millis(50));
+                }
+            }
+            prepare_yudi_usb(false)?;
+            if read(role)? == "none" {
+                fs::write(role, "peripheral").with_context(|| format!("restore peripheral mode at {ROLE}"))?;
+                let until = Instant::now() + Duration::from_secs(2);
+                while read(role)? != "peripheral" {
+                    anyhow::ensure!(Instant::now() < until, "{controller} did not enter peripheral mode");
+                    sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    anyhow::bail!("yudi: adb gadget did not bind to {controller}");
+}
+
 /// Set each of [`BUILD_VERSION`] to the installed system's value. An earlier
 /// run of the recovery service may have set it already, and init sets such
 /// a property only once.
@@ -846,7 +921,14 @@ fn recovery() -> Result<()> {
                 let _ = skyward_sys::kmsg(&format!("clear the old USB mode: {error:#}"));
             }
         }
-        if let Err(error) = skyward_sys::set_prop("sys.usb.config", "adb") {
+        let start_adb = || {
+            #[cfg(target_os = "android")]
+            if cfg.device.codename == "yudi" && request.work != bcb::Work::Fastboot {
+                return start_yudi_adb();
+            }
+            skyward_sys::set_prop("sys.usb.config", "adb")
+        };
+        if let Err(error) = start_adb() {
             let _ = skyward_sys::kmsg(&format!("start adb: {error:#}"));
         }
         if !request.work.lasts() {
