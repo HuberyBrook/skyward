@@ -753,6 +753,8 @@ const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.
 /// Fastbootd must be able to do this without mounting super.
 #[cfg(target_os = "android")]
 fn prepare_yudi_usb(fastboot: bool) -> Result<()> {
+    use skyward_modules::modprobe::{Modprobe, FIRST_STAGE};
+    use std::fs;
     use std::thread::sleep;
     use std::time::{Duration, Instant};
 
@@ -761,40 +763,67 @@ fn prepare_yudi_usb(fastboot: bool) -> Result<()> {
         .or_else(|| skyward_sys::prop("ro.boot.usbcontroller").filter(|name| !name.is_empty()))
         .unwrap_or_else(|| "a600000.dwc3".into());
     let udc = Path::new("/sys/class/udc").join(&controller);
-    let dir = skyward_modules::source_dir("vendor_boot")?;
+    let wrapper = Path::new("/sys/bus/platform/devices/a600000.ssusb");
+    let mode = wrapper.join("mode");
     let display = Path::new("/dev/dri/card0");
     let mut modules = Vec::new();
     if !udc.exists() {
-        modules.extend(["i2c-msm-geni", "repeater-i2c-eusb2", "phy-msm-snps-eusb2", "dwc3-msm"]);
+        // These providers are wired up by DT rather than ELF imports.
+        // The base DT uses usb-nop-xceiv for the SS PHY; the QMP driver
+        // is also in the yudi recovery list for boards with the combo PHY.
+        modules.extend([
+            "i2c-msm-geni",
+            "repeater-i2c-eusb2",
+            "phy-msm-snps-eusb2",
+            "phy-generic",
+            "phy-msm-ssusb-qmp",
+            "ps5169",
+            "dwc3-msm",
+        ]);
     }
     if fastboot && !display.exists() {
         modules.push("msm_drm");
     }
-    for name in modules {
-        if let Err(error) = skyward_modules::load(std::slice::from_ref(&dir), &[name.to_owned()]) {
-            let _ = skyward_sys::kmsg(&format!("yudi: load {name} from vendor_boot: {error:#}"));
+    if !modules.is_empty() {
+        let cmdline = fs::read_to_string("/proc/cmdline").context("read module options from /proc/cmdline")?;
+        let mut probe = Modprobe::new(&[FIRST_STAGE.to_owned()], "modules.load.recovery", &cmdline)?;
+        for name in modules {
+            if let Err(error) = probe.load(name) {
+                let _ = skyward_sys::kmsg(&format!("yudi: USB module {name}: {error:#}"));
+            }
         }
     }
     let until = Instant::now() + Duration::from_secs(5);
-    let mode = Path::new("/sys/bus/platform/devices/a600000.ssusb/mode");
-    let mut retried = false;
+    let mut asked = false;
     while Instant::now() < until {
-        if udc.exists() && (!fastboot || display.exists()) {
+        let role = fs::read_to_string(&mode).unwrap_or_default();
+        if udc.exists() && role.trim() == "peripheral" && (!fastboot || display.exists()) {
             if skyward_sys::prop("sys.usb.controller").as_deref() != Some(controller.as_str()) {
                 skyward_sys::set_prop("sys.usb.controller", &controller)?;
             }
             return skyward_sys::kmsg(&format!("yudi: USB controller {controller} is ready"));
         }
-        if !udc.exists() && mode.exists() && !retried {
-            retried = true;
-            let _ = std::fs::write(mode, "idle");
-            if let Err(error) = std::fs::write(mode, "peripheral") {
+        if role.trim() == "none" && !asked {
+            asked = true;
+            if let Err(error) = fs::write(&mode, "peripheral") {
                 let _ = skyward_sys::kmsg(&format!("yudi: set USB peripheral role: {error}"));
             }
         }
         sleep(Duration::from_millis(100));
     }
-    anyhow::bail!("yudi: UDC {} ready={}, display ready={}", udc.display(), udc.exists(), display.exists());
+    if let Ok(deferred) = fs::read_to_string("/sys/kernel/debug/devices_deferred") {
+        for line in deferred.lines().filter(|line| ["a600000", "88e3000", "88e8000", "usb_nop_phy"].iter().any(|name| line.contains(name))) {
+            let _ = skyward_sys::kmsg(&format!("yudi: USB deferred probe: {line}"));
+        }
+    }
+    anyhow::bail!(
+        "yudi: USB startup controller={controller} udc={} wrapper={} driver={:?} role={:?} display={}",
+        udc.exists(),
+        wrapper.exists(),
+        fs::read_link(wrapper.join("driver")).ok(),
+        fs::read_to_string(mode).ok().map(|v| v.trim().to_owned()),
+        display.exists()
+    );
 }
 
 /// Init can publish "adb" even when writing g1/UDC failed. Check the
@@ -859,14 +888,6 @@ fn start_yudi_adb() -> Result<()> {
                 }
             }
             prepare_yudi_usb(false)?;
-            if read(role)? == "none" {
-                fs::write(role, "peripheral").with_context(|| format!("restore peripheral mode at {ROLE}"))?;
-                let until = Instant::now() + Duration::from_secs(2);
-                while read(role)? != "peripheral" {
-                    anyhow::ensure!(Instant::now() < until, "{controller} did not enter peripheral mode");
-                    sleep(Duration::from_millis(50));
-                }
-            }
         }
     }
     anyhow::bail!("yudi: adb gadget did not bind to {controller}");
@@ -909,8 +930,8 @@ fn recovery() -> Result<()> {
         let request = message.request();
         let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
         #[cfg(target_os = "android")]
-        if cfg.device.codename == "yudi" {
-            if let Err(error) = prepare_yudi_usb(request.work == bcb::Work::Fastboot) {
+        if cfg.device.codename == "yudi" && request.work == bcb::Work::Fastboot {
+            if let Err(error) = prepare_yudi_usb(true) {
                 let _ = skyward_sys::kmsg(&format!("USB startup: {error:#}"));
             }
         }
@@ -924,6 +945,7 @@ fn recovery() -> Result<()> {
         let start_adb = || {
             #[cfg(target_os = "android")]
             if cfg.device.codename == "yudi" && request.work != bcb::Work::Fastboot {
+                prepare_yudi_usb(false)?;
                 return start_yudi_adb();
             }
             skyward_sys::set_prop("sys.usb.config", "adb")
