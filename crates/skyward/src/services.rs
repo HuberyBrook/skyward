@@ -52,7 +52,7 @@ pub fn start(services: &[Service], libraries: Option<&Path>) -> Result<()> {
             continue;
         }
         let mut s = s.clone();
-        if let Some(dir) = libraries {
+        if let Some(dir) = libraries.filter(|_| s.loader.is_none() || !s.libraries.is_empty()) {
             s.libraries.push(dir.to_string_lossy().into_owned());
         }
         let who = Credentials::of(&s, &known)?;
@@ -315,7 +315,7 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
     // A program run once has ended, and one between restarts has nothing in
     // memory to keep either.
     for s in services.iter().filter(|s| !s.oneshot) {
-        let Some(pid) = running(&s.path) else { continue };
+        let Some(pid) = running_program(&s.path, s.loader.as_deref()) else { continue };
         let process = Process::new(pid as i32).with_context(|| format!("open process {pid}"))?;
         for map in process.maps().with_context(|| format!("read the mappings of {}", s.path))? {
             if let MMapPath::Path(p) = map.pathname {

@@ -737,18 +737,30 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if socket.exists() {
         fs::remove_file(&socket).with_context(|| format!("take away {}", socket.display()))?;
     }
-    let mut path: Vec<String> = cfg.libraries.clone();
-    if let Some(dir) = libraries {
-        path.push(dir.to_string_lossy().into_owned());
-    }
-    let mut child = Process::new(&cfg.supplicant)
-        .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
+    let mut cmd = match &cfg.loader {
+        Some(loader) => {
+            let mut cmd = Process::new(loader);
+            cmd.arg(&cfg.supplicant);
+            cmd
+        }
+        None => Process::new(&cfg.supplicant),
+    };
+    cmd.args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
         .arg(&settings)
-        .env("LD_LIBRARY_PATH", path.join(":"))
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    if cfg.loader.is_none() || !cfg.libraries.is_empty() {
+        let mut path: Vec<String> = cfg.libraries.clone();
+        if let Some(dir) = libraries {
+            path.push(dir.to_string_lossy().into_owned());
+        }
+        if !path.is_empty() {
+            cmd.env("LD_LIBRARY_PATH", path.join(":"));
+        }
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("start {}", cfg.supplicant))?;
     let until = Instant::now() + SOCKET_WAIT;

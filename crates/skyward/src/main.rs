@@ -479,11 +479,23 @@ fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
     skyward_modules::load(&dirs, names)
 }
 
+/// Whether a module named `name` exists in any of `dirs`, treating `-` and `_`
+/// as equivalent the way the kernel module loader does.
+fn module_exists(dirs: &[PathBuf], name: &str) -> bool {
+    let alt_under = name.replace('-', "_");
+    let alt_dash = name.replace('_', "-");
+    dirs.iter().any(|dir| {
+        dir.join(format!("{name}.ko")).is_file()
+            || dir.join(format!("{alt_under}.ko")).is_file()
+            || dir.join(format!("{alt_dash}.ko")).is_file()
+    })
+}
+
 /// Load the optional stock modules that exist, then the required modules.
 fn load_configured_modules(cfg: &DeviceConfig) -> Result<Vec<PathBuf>> {
     let dirs = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
     let names: Vec<String> = cfg.modules.load_optional.iter()
-        .filter(|name| dirs.iter().any(|dir| dir.join(format!("{name}.ko")).is_file()))
+        .filter(|name| module_exists(&dirs, name))
         .chain(&cfg.modules.load)
         .cloned()
         .collect();
@@ -504,19 +516,22 @@ const BINDER_NODES: [&str; 3] = ["binder", "hwbinder", "vndbinder"];
 /// WLAN's supplicant register itself.
 #[cfg(target_os = "android")]
 fn bring_up_binder() -> Result<()> {
-    if Path::new("/dev/binder").exists() {
-        return Ok(());
-    }
+    use std::os::unix::fs::PermissionsExt;
+
     let at = Path::new(BINDERFS);
-    std::fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
-    let kind = std::ffi::CString::new("binder").expect("binder holds no NUL");
-    let target = std::ffi::CString::new(BINDERFS).expect("the binderfs folder holds no NUL");
-    if unsafe { libc::mount(kind.as_ptr(), target.as_ptr(), kind.as_ptr(), 0, std::ptr::null()) } != 0 {
-        let e = std::io::Error::last_os_error();
-        // Found mounted already is what is wanted here.
-        if e.raw_os_error() != Some(libc::EBUSY) {
-            return Err(e).with_context(|| format!("mount binderfs on {BINDERFS}"));
+    let mut created = false;
+    if !Path::new("/dev/binder").exists() {
+        std::fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
+        let kind = std::ffi::CString::new("binder").expect("binder holds no NUL");
+        let target = std::ffi::CString::new(BINDERFS).expect("the binderfs folder holds no NUL");
+        if unsafe { libc::mount(kind.as_ptr(), target.as_ptr(), kind.as_ptr(), 0, std::ptr::null()) } != 0 {
+            let e = std::io::Error::last_os_error();
+            // Found mounted already is what is wanted here.
+            if e.raw_os_error() != Some(libc::EBUSY) {
+                return Err(e).with_context(|| format!("mount binderfs on {BINDERFS}"));
+            }
         }
+        created = true;
     }
     for name in BINDER_NODES {
         let node = at.join(name);
@@ -525,8 +540,14 @@ fn bring_up_binder() -> Result<()> {
             std::os::unix::fs::symlink(&node, &link)
                 .with_context(|| format!("point {} at {}", link.display(), node.display()))?;
         }
+        if link.exists() {
+            std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o666))
+                .with_context(|| format!("open {} to every program", link.display()))?;
+        }
     }
-    skyward_sys::kmsg("the binder drivers are up")?;
+    if created {
+        skyward_sys::kmsg("the binder drivers are up")?;
+    }
     Ok(())
 }
 
@@ -581,7 +602,17 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
         let handed = hand_over(&cfg.owners).context("hand the phone's own files to their accounts")?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
     }
-    let hardware: Vec<String> = services.iter().filter_map(|s| s.ready_hardware_service.clone()).collect();
+    let mut hardware: Vec<String> = services.iter().filter_map(|s| s.ready_hardware_service.clone()).collect();
+    let mut registering: Vec<String> = services.iter().flat_map(|s| s.ready_service.iter().chain(&s.registers).cloned()).collect();
+    if let Some(wlan) = &cfg.wlan {
+        for name in std::iter::once(&wlan.service).chain(&wlan.registers) {
+            if name.contains("::") {
+                hardware.push(name.clone());
+            } else {
+                registering.push(name.clone());
+            }
+        }
+    }
     if !hardware.is_empty() {
         secure::prepare_hardware_directory(&hardware).context("make the hardware services' directory")?;
         skyward_sys::kmsg("the directory for the phone's hardware services can run")?;
@@ -591,14 +622,13 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
     // registers whenever the WLAN is turned on, and the directory can no
     // longer start again by then: the key service registers with it below,
     // and nothing would register that again.
-    let mut registering: Vec<String> = services.iter().flat_map(|s| s.ready_service.iter().chain(&s.registers).cloned()).collect();
-    registering.extend(cfg.wlan.iter().map(|w| w.service.clone()));
     let files: Vec<String> = services.iter().filter_map(|s| s.description.clone()).collect();
     if !registering.is_empty() || !files.is_empty() {
         let described = secure::publish_descriptions(&registering, &files).context("publish the phone's service descriptions")?;
         skyward_sys::kmsg(&format!("{described} of the phone's own service descriptions published"))?;
     }
-    if !services.is_empty() {
+    let uses_loader = services.iter().any(|s| s.loader.is_some()) || cfg.wlan.as_ref().is_some_and(|w| w.loader.is_some());
+    if !services.is_empty() || uses_loader {
         secure::prepare_loader().context("give the installed system's programs their loader")?;
         skyward_sys::kmsg("the installed system's programs have the loader they ask for")?;
     }
@@ -606,12 +636,17 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
     if let Some(dir) = &libraries {
         skyward_sys::kmsg(&format!("the phone's own libraries are at {}", dir.display()))?;
     }
+    if uses_loader {
+        secure::prepare_linker_config(libraries.as_deref()).context("configure dynamic linker namespaces")?;
+        skyward_sys::kmsg("dynamic linker namespaces configured for installed loader")?;
+    }
     let (sensors, services): (Vec<_>, Vec<_>) = services.into_iter().partition(|s| s.sensor_setup.is_some());
     if let Some(config) = cfg.orientation.as_ref().filter(|_| !sensors.is_empty()) {
         let start = || -> Result<()> {
             let dirs = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
-            let modules: Vec<_> = config.modules.iter().filter(|name| dirs.iter().any(|dir| dir.join(format!("{name}.ko")).is_file())).cloned().collect();
+            let modules: Vec<_> = config.modules.iter().filter(|name| module_exists(&dirs, name)).cloned().collect();
             skyward_modules::load(&dirs, &modules)?;
+            let _ = skyward_sys::ueventd::apply();
             orientation::prepare(config)?;
             services::start(&sensors, libraries.as_deref())
         };

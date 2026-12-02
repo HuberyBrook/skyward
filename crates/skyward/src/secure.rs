@@ -58,7 +58,13 @@ const SYSTEM_LOADER: &str = "/mnt/system/system/bin/bootstrap/linker64";
 /// Which programs may register which hardware services, and where the
 /// directory for those services looks for that.
 const SERVICE_LABELS: &str = "/mnt/system/system/etc/selinux/plat_hwservice_contexts";
+const PLATFORM_SERVICE_LABELS: &str = "/mnt/system/system/etc/selinux/plat_service_contexts";
 const RECOVERY_LABELS: &str = "/system/etc/selinux";
+
+/// Where Android's dynamic linker reads its namespace configuration, and the
+/// recovery ramdisk's stock copy.
+const LINKER_CONFIG: &str = "/linkerconfig/ld.config.txt";
+const STOCK_LINKER_CONFIG: &str = "/system/etc/ld.config.txt";
 
 /// The driver the phone's hardware services talk over, as they expect to
 /// find it and as a recovery has it.
@@ -142,6 +148,12 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     fs::set_permissions(RECOVERY_LABELS, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .with_context(|| format!("open {RECOVERY_LABELS} to every user"))?;
     fs::copy(from, &into).with_context(|| format!("copy {} to {}", from.display(), into.display()))?;
+    fs::set_permissions(&into, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .with_context(|| format!("let every user read {}", into.display()))?;
+    let manifest_dir = Path::new(RECOVERY_MANIFEST).parent().expect("manifest is in a directory");
+    fs::create_dir_all(manifest_dir).with_context(|| format!("make {}", manifest_dir.display()))?;
+    fs::set_permissions(manifest_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .with_context(|| format!("open {} to every user", manifest_dir.display()))?;
     fs::write(RECOVERY_MANIFEST, describe_hardware(wanted)?).with_context(|| format!("write {RECOVERY_MANIFEST}"))?;
     fs::set_permissions(RECOVERY_MANIFEST, std::os::unix::fs::PermissionsExt::from_mode(0o644))
         .with_context(|| format!("let every user read {RECOVERY_MANIFEST}"))?;
@@ -213,6 +225,96 @@ fn image(file: &Path) -> Result<(u64, u64)> {
     Ok((start, entry.size()))
 }
 
+/// Configure Android's dynamic linker namespaces so vendor programs launched
+/// via the installed system's loader resolve VNDK libraries cleanly without
+/// colliding with the newer system's C++/OpenSSL/libbinder ABI, while keeping
+/// the recovery ramdisk's own `[recovery]` namespace intact for `/system/bin`.
+pub fn prepare_linker_config(vndk_libs: Option<&Path>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = fs::read_to_string(LINKER_CONFIG)
+        .or_else(|_| fs::read_to_string(STOCK_LINKER_CONFIG))
+        .unwrap_or_default();
+    let mut recovery_dirs = Vec::new();
+    let mut recovery_body = Vec::new();
+    let mut section: Option<&str> = None;
+    for line in base.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = Some(name);
+            continue;
+        }
+        match section {
+            None => {
+                if let Some(rest) = trimmed.strip_prefix("dir.recovery") {
+                    let dir = rest.trim_start().strip_prefix('=').map(str::trim).unwrap_or("");
+                    if !matches!(dir, "/vendor/bin" | "/odm/bin" | "") {
+                        recovery_dirs.push(format!("dir.recovery = {dir}"));
+                    }
+                }
+            }
+            Some("recovery") => recovery_body.push(line.to_string()),
+            Some(_) => {}
+        }
+    }
+    if recovery_dirs.is_empty() {
+        recovery_dirs.push("dir.recovery = /system/bin".to_string());
+        recovery_dirs.push("dir.recovery = /system_root/system/bin".to_string());
+    }
+    if recovery_body.is_empty() {
+        recovery_body.push("namespace.default.isolated = false".to_string());
+        recovery_body.push("namespace.default.search.paths = /system/${LIB}:/vendor/${LIB}".to_string());
+    }
+
+    let vndk_apex = vndk_libs.and_then(Path::parent);
+    let mut vendor_search = String::from("/odm/${LIB}:/odm/${LIB}/hw:/odm/${LIB}/egl:/vendor/${LIB}:/vendor/${LIB}/hw:/vendor/${LIB}/egl");
+    let mut vendor_permitted = String::from("/odm:/vendor:/system/vendor");
+    if let Some(apex) = vndk_apex {
+        let apex = apex.display();
+        vendor_search.push_str(&format!(":{apex}/${{LIB}}"));
+        vendor_permitted.push_str(&format!(":{apex}"));
+    }
+
+    let mut out = String::new();
+    for dir in &recovery_dirs {
+        out.push_str(dir);
+        out.push('\n');
+    }
+    out.push_str("dir.vendor = /vendor/bin\n");
+    out.push_str("dir.vendor = /odm/bin\n");
+    out.push_str("dir.installed = /mnt/system/system/bin\n");
+    out.push_str("dir.installed = /mnt/system_ext/bin\n\n");
+    out.push_str("[recovery]\n");
+    for line in &recovery_body {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("\n[vendor]\n");
+    out.push_str("additional.namespaces = system\n");
+    out.push_str("namespace.default.isolated = true\n");
+    out.push_str("namespace.default.visible = true\n");
+    out.push_str(&format!("namespace.default.search.paths = {vendor_search}\n"));
+    out.push_str(&format!("namespace.default.permitted.paths = {vendor_permitted}\n"));
+    out.push_str("namespace.default.links = system\n");
+    out.push_str("namespace.default.link.system.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so:liblog.so:libz.so:libbinder_ndk.so:libnativewindow.so:libsync.so:libvndksupport.so:libcgrouprc.so:libneuralnetworks_packageinfo.so:libEGL.so:libGLESv1_CM.so:libGLESv2.so:libGLESv3.so:libvulkan.so:libandroid_net.so:libclang_rt.ubsan_standalone-aarch64-android.so\n\n");
+    out.push_str("namespace.system.isolated = true\n");
+    out.push_str("namespace.system.search.paths = /mnt/system/system/${LIB}/bootstrap:/mnt/system/system/${LIB}:/mnt/system_ext/${LIB}:/apex/com.android.runtime/${LIB}/bionic\n");
+    out.push_str("namespace.system.permitted.paths = /mnt/system:/mnt/system_ext:/apex/com.android.runtime\n\n");
+    out.push_str("[installed]\n");
+    out.push_str("namespace.default.isolated = false\n");
+    out.push_str("namespace.default.search.paths = /mnt/system/system/${LIB}/bootstrap:/mnt/system/system/${LIB}:/mnt/system_ext/${LIB}:/apex/com.android.runtime/${LIB}/bionic\n");
+
+    let config = Path::new(LINKER_CONFIG);
+    let dir = config.parent().expect("linker config is in a directory");
+    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("open {} to every user", dir.display()))?;
+    fs::write(config, out).with_context(|| format!("write {LINKER_CONFIG}"))?;
+    fs::set_permissions(config, fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("let every user read {LINKER_CONFIG}"))?;
+    Ok(())
+}
+
 /// Give the phone's service directory the descriptions of the services in
 /// `wanted`, and the description files in `files`, which the phone keeps
 /// apart from the rest. The directory turns away a hardware service the
@@ -222,8 +324,22 @@ fn image(file: &Path) -> Result<(u64, u64)> {
 /// at once, and one file it cannot make sense of leaves it describing
 /// nothing.
 pub fn publish_descriptions(wanted: &[String], files: &[String]) -> Result<usize> {
+    let labels = Path::new(PLATFORM_SERVICE_LABELS);
+    let labels_into = Path::new(RECOVERY_LABELS).join(labels.file_name().expect("a named file"));
+    if labels.is_file() && !labels_into.exists() {
+        fs::create_dir_all(RECOVERY_LABELS).with_context(|| format!("make {RECOVERY_LABELS}"))?;
+        fs::set_permissions(RECOVERY_LABELS, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .with_context(|| format!("open {RECOVERY_LABELS} to every user"))?;
+        fs::copy(labels, &labels_into).with_context(|| format!("copy {} to {}", labels.display(), labels_into.display()))?;
+        fs::set_permissions(&labels_into, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .with_context(|| format!("let every user read {}", labels_into.display()))?;
+    }
     let into = Path::new(RECOVERY_DESCRIPTIONS);
     fs::create_dir_all(into).with_context(|| format!("make {}", into.display()))?;
+    if let Some(parent) = into.parent() {
+        fs::set_permissions(parent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .with_context(|| format!("open {} to every user", parent.display()))?;
+    }
     // Both directories read these as the users their init scripts name,
     // and what the recovery makes under its own umask is root's alone: the
     // folder and each description are given the modes the system's own

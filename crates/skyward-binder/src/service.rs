@@ -42,9 +42,34 @@ fn methods_of(sdk: u32) -> Methods {
 /// The recovery's own version, which its property files give.
 const SDK: &str = "ro.build.version.sdk";
 
-fn methods() -> Result<Methods> {
+/// The recovery's own service directory and the installed system's property
+/// file. Where a recovery ships no directory of its own and runs the installed
+/// system's instead, the installed system's SDK says how that directory
+/// numbers its methods.
+const RECOVERY_DIRECTORY: &str = "/system/bin/servicemanager";
+const INSTALLED_PROPS: &str = "/mnt/system/system/build.prop";
+
+fn parse_sdk(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("ro.build.version.sdk=")?;
+        value.trim().parse().ok()
+    })
+}
+
+fn directory_sdk() -> Result<u32> {
+    let installed = (!std::path::Path::new(RECOVERY_DIRECTORY).exists())
+        .then(|| std::fs::read_to_string(INSTALLED_PROPS).ok())
+        .flatten()
+        .and_then(|text| parse_sdk(&text));
+    if let Some(sdk) = installed {
+        return Ok(sdk);
+    }
     let sdk = skyward_sys::prop(SDK).with_context(|| format!("the recovery says no {SDK}"))?;
-    Ok(methods_of(sdk.parse().with_context(|| format!("{SDK} is {sdk:?}"))?))
+    sdk.parse().with_context(|| format!("{SDK} is {sdk:?}"))
+}
+
+fn methods() -> Result<Methods> {
+    Ok(methods_of(directory_sdk()?))
 }
 
 /// Every dump priority a service can register at.
@@ -151,5 +176,13 @@ mod tests {
         assert_eq!(methods_of(35), methods_of(33));
         assert_eq!(methods_of(36), Methods { check_service: 3, list_services: 6, is_declared: 9 }, "the 17 Ultra's recovery");
         assert_eq!(methods_of(37), methods_of(36));
+    }
+
+    #[test]
+    fn parses_installed_sdk_for_system_service_directory() {
+        let props = "# build properties\nro.build.version.release=17\nro.build.version.sdk=37\n";
+        assert_eq!(parse_sdk(props), Some(37));
+        assert_eq!(parse_sdk("ro.build.version.sdk=35\n"), Some(35));
+        assert_eq!(parse_sdk("ro.build.version.sdk=abc\n"), None);
     }
 }

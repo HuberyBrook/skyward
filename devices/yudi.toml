@@ -59,7 +59,7 @@ mounted = ["persist"]
 [orientation]
 remoteproc = "slpi"
 firmware = ["slpir.jsn", "slpius.jsn"]
-modules = ["qrtr", "qrtr-smd", "qcom-q6v5-pas", "sensors_ssc", "frpc_adsprpc"]
+modules = ["qrtr", "qrtr-smd", "qcom_q6v5_pas", "sensors_ssc", "frpc-adsprpc"]
 swap_xy = true
 flip_x = true
 
@@ -181,7 +181,6 @@ groups = ["root", "system", "wakelock", "graphics"]
 [[service]]
 path = "/mnt/system/system/bin/servicemanager"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64"]
 user = "system"
 groups = ["system", "readproc"]
 
@@ -191,7 +190,6 @@ path = "/mnt/system_ext/bin/hwservicemanager"
 # /system/system_ext/bin/... 的绝对路径符号链接，recovery 下解析不了，
 # 真实文件在 system_ext 分区（挂载在 /mnt/system_ext）。
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64", "/mnt/system_ext/lib64"]
 ready_property = "hwservicemanager.ready"
 user = "system"
 groups = ["system", "readproc"]
@@ -205,7 +203,6 @@ groups = ["system", "readproc"]
 [[service]]
 path = "/vendor/bin/qseecomd"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
 ready_property = "vendor.sys.listeners.registered"
 user = "root"
 groups = ["root", "drmrpc"]
@@ -213,7 +210,6 @@ groups = ["root", "drmrpc"]
 [[service]]
 path = "/vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
 ready_hardware_service = "vendor.qti.hardware.qseecom@1.0::IQSEECom/default"
 user = "system"
 groups = ["system", "drmrpc"]
@@ -221,7 +217,6 @@ groups = ["system", "drmrpc"]
 [[service]]
 path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
 ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
 registers = [
     "android.hardware.security.keymint.IRemotelyProvisionedComponent/default",
@@ -234,7 +229,6 @@ groups = ["system", "drmrpc"]
 [[service]]
 path = "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
 ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 user = "system"
 groups = ["system"]
@@ -243,7 +237,6 @@ groups = ["system"]
 path = "/vendor/bin/pd-mapper"
 sensor_setup = "mapper"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
 user = "system"
 groups = ["system"]
 
@@ -252,7 +245,6 @@ path = "/vendor/bin/sscrpcd"
 args = ["sensorspd"]
 sensor_setup = "registry"
 loader = "/system/bin/bootstrap/linker64"
-libraries = ["/vendor/lib64", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
 user = "system"
 groups = ["system", "wakelock"]
 capabilities = ["BLOCK_SUSPEND"]
@@ -277,18 +269,19 @@ firmware = [
 ]
 interface = "wlan0"
 supplicant = "/vendor/bin/hw/wpa_supplicant"
-libraries = ["/vendor/lib64", "/system/lib64"]
-service = "android.hardware.wifi.supplicant.ISupplicant/default"
+loader = "/system/bin/bootstrap/linker64"
+service = "android.hardware.wifi.supplicant@1.4::ISupplicant/default"
+registers = ["vendor.qti.hardware.wifi.supplicant@2.2::ISupplicantVendor/default"]
 probe = "http://connect.rom.miui.com/generate_204"
 
 # 小米 OTA 服务器（中国版系统自带的更新器所询问的地址）
 [update]
 server = "https://update.miui.com/updates/miotaV3.php"
 
-# 震动：qcom-hv-haptics，与 fuxi 同一驱动。真机 /sys/class/qcom-haptics/lra_frequency_hz 存在。
-# click/resonance/strength 沿用 fuxi 的取值（同驱动、同代平台），未在 yudi 上逐一试过。
+# 震动：qcom-hv-haptics，LRA 谐振频率 240 Hz（lra_frequency_hz = 2414）。
+# 设备树里 effect_0 是 150 Hz / 1850 mV 通用占位波形，偏离谐振频率且电压过低；
+# 去掉 click 后由 Skyward 按实测谐振频率合成 FIFO 波形，走驱动 custom FIFO 5000 mV 驱动。
 [haptics]
-click = 0
 resonance = "/sys/class/qcom-haptics/lra_frequency_hz"
 strength = { lightest = 0.5, strongest = 1.0 }
 

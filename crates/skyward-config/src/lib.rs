@@ -124,6 +124,10 @@ pub struct Wlan {
     pub interface: String,
     /// The phone's own wpa_supplicant.
     pub supplicant: String,
+    /// A loader the supplicant is run through rather than by the one its own
+    /// header asks for.
+    #[serde(default)]
+    pub loader: Option<String>,
     /// Directories for its LD_LIBRARY_PATH, searched in order and before
     /// the libraries of the vendor interface the phone was built against.
     #[serde(default)]
@@ -132,6 +136,10 @@ pub struct Wlan {
     /// which the directory takes only from a program the running system
     /// describes.
     pub service: String,
+    /// Additional services it registers besides `service`, such as a vendor
+    /// HIDL extension.
+    #[serde(default)]
+    pub registers: Vec<String>,
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
@@ -1093,5 +1101,22 @@ mod tests {
         assert!(!sensor.uses(Path::new("/mnt/system")), "its /system/lib64 is the recovery's own");
         assert!(!report.uses(Path::new("/vendor")));
         assert!(listeners.uses(Path::new("/vendor")));
+    }
+
+    #[test]
+    fn parses_yudi() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/yudi.toml")).unwrap();
+        assert_eq!(cfg.device.codename, "yudi");
+        let orientation = cfg.orientation.expect("yudi has an orientation sensor");
+        assert_eq!(orientation.remoteproc, "slpi");
+        assert!(orientation.modules.contains(&"frpc-adsprpc".to_string()));
+        assert!(orientation.modules.contains(&"qcom_q6v5_pas".to_string()));
+        let wlan = cfg.wlan.expect("yudi has WLAN");
+        assert_eq!(wlan.loader.as_deref(), Some("/system/bin/bootstrap/linker64"));
+        assert!(wlan.libraries.is_empty());
+        assert_eq!(wlan.service, "android.hardware.wifi.supplicant@1.4::ISupplicant/default");
+        assert_eq!(wlan.registers, ["vendor.qti.hardware.wifi.supplicant@2.2::ISupplicantVendor/default"]);
+        let haptics = cfg.haptics.expect("yudi has a motor");
+        assert_eq!(haptics.click, None, "synthesizes resonant FIFO clicks at full custom FIFO vmax");
     }
 }
